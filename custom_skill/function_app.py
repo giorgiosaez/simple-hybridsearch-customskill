@@ -69,7 +69,9 @@ def summarize_record(data: dict[str, object]) -> dict[str, str]:
         get_credential() as credential,
         OpenAI(
             base_url=f"{endpoint}/openai/v1/",
-            api_key=get_bearer_token_provider(credential, "https://ai.azure.com/.default"),
+            api_key=get_bearer_token_provider(
+                credential, "https://cognitiveservices.azure.com/.default"
+            ),
             timeout=30,
             max_retries=0,
         ) as model,

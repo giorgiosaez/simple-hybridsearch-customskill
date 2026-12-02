@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 from azure.core.exceptions import AzureError
-from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+from azure.identity import AzureCliCredential, DefaultAzureCredential, ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient, ContentSettings
 from dotenv import load_dotenv
 
@@ -47,13 +47,15 @@ def read_required_setting(name: str) -> str:
     return value
 
 
-def get_credential() -> DefaultAzureCredential | ManagedIdentityCredential:
+def get_credential() -> AzureCliCredential | DefaultAzureCredential | ManagedIdentityCredential:
     """Select local/default or managed-identity authentication from AZURE_AUTH_MODE."""
     mode = os.environ.get("AZURE_AUTH_MODE", "default")
     if mode == "managed":
         return ManagedIdentityCredential(client_id=os.environ.get("AZURE_CLIENT_ID"))
+    if mode == "cli":
+        return AzureCliCredential(process_timeout=60)  # az can be slow to start
     if mode != "default":
-        raise InputError("AZURE_AUTH_MODE must be 'default' or 'managed'")
+        raise InputError("AZURE_AUTH_MODE must be 'default', 'cli' or 'managed'")
     return DefaultAzureCredential()
 
 

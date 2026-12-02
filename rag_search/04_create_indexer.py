@@ -15,10 +15,12 @@ import os
 import re
 import sys
 from datetime import timedelta
+from typing import Any
 from urllib.parse import urlparse
 
 from azure.core.exceptions import AzureError
 from azure.identity import (
+    AzureCliCredential,
     DefaultAzureCredential,
     ManagedIdentityCredential,
     get_bearer_token_provider,
@@ -26,6 +28,7 @@ from azure.identity import (
 from azure.search.documents.indexes import SearchIndexClient, SearchIndexerClient
 from azure.search.documents.indexes.models import (
     AzureOpenAIEmbeddingSkill,
+    CognitiveServicesAccount,
     CognitiveServicesAccountKey,
     ConditionalSkill,
     DefaultCognitiveServicesAccount,
@@ -87,6 +90,11 @@ class InputError(ValueError):
     """A validation message safe for operational output."""
 
 
+# First Search API version after the SDK's default (2025-09-01) that accepts a skillset
+# billed through Search's managed identity (AIServicesByIdentity).
+KEYLESS_BILLING_API_VERSION = "2026-04-01"
+
+
 def read_required_setting(name: str) -> str:
     """Read a required setting, validate HTTPS endpoints, and normalize OpenAI URLs."""
     value = os.environ.get(name, "").strip()
@@ -113,13 +121,15 @@ def read_required_setting(name: str) -> str:
     return value
 
 
-def get_credential() -> DefaultAzureCredential | ManagedIdentityCredential:
+def get_credential() -> AzureCliCredential | DefaultAzureCredential | ManagedIdentityCredential:
     """Select local/default or managed-identity authentication from AZURE_AUTH_MODE."""
     mode = os.environ.get("AZURE_AUTH_MODE", "default")
     if mode == "managed":
         return ManagedIdentityCredential(client_id=os.environ.get("AZURE_CLIENT_ID"))
+    if mode == "cli":
+        return AzureCliCredential(process_timeout=60)  # az can be slow to start
     if mode != "default":
-        raise InputError("AZURE_AUTH_MODE must be 'default' or 'managed'")
+        raise InputError("AZURE_AUTH_MODE must be 'default', 'cli' or 'managed'")
     return DefaultAzureCredential()
 
 
@@ -392,6 +402,50 @@ def check_embedding_settings(
     return openai_endpoint.rstrip("/").removesuffix("/openai/v1")
 
 
+class AIServicesByIdentity(CognitiveServicesAccount):
+    """Bill built-in skills to a Foundry resource through Search's managed identity.
+
+    This is the keyless alternative to CognitiveServicesAccountKey, for resources
+    that have local (key) authentication disabled. The SDK version pinned here
+    predates the type, so it is defined here; it serializes to the documented
+    #Microsoft.Azure.Search.AIServicesByIdentity body. No identity is sent, which
+    means Search's system-assigned identity, so that identity needs the Cognitive
+    Services User role (or equivalent data access) on the Foundry resource.
+    """
+
+    # The SDK's serializer reads this map; it mirrors how the SDK declares its own models.
+    _attribute_map = {  # noqa: RUF012
+        "odata_type": {"key": "@odata\\.type", "type": "str"},
+        "description": {"key": "description", "type": "str"},
+        "subdomain_url": {"key": "subdomainUrl", "type": "str"},
+    }
+
+    def __init__(self, *, subdomain_url: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.odata_type = "#Microsoft.Azure.Search.AIServicesByIdentity"
+        self.subdomain_url = subdomain_url
+
+
+def check_ai_services_endpoint(endpoint: str) -> str:
+    """Require an HTTPS Foundry (AIServices) resource URL and return it without a slash."""
+    parsed = urlparse(endpoint)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path.strip("/")
+        or not parsed.hostname.endswith((".cognitiveservices.azure.com", ".services.ai.azure.com"))
+    ):
+        raise InputError(
+            "AZURE_AI_SERVICES_ENDPOINT must be a Foundry resource URL such as "
+            "https://<name>.cognitiveservices.azure.com"
+        )
+    return endpoint.rstrip("/")
+
+
 def build_enrichment_skillset(
     *,
     index_name: str,
@@ -406,6 +460,7 @@ def build_enrichment_skillset(
     chunk_number_skill_endpoint: str,
     chunk_number_skill_key: str,
     ai_services_key: str | None = None,
+    ai_services_endpoint: str | None = None,
     split_length: int = 5000,
     split_overlap: int = 750,
 ) -> SearchIndexerSkillset:
@@ -542,11 +597,18 @@ def build_enrichment_skillset(
         outputs=[skill_output("output", "language_metadata")],
     )
 
-    # Built-in skills are free for 20 documents per indexer per day. With an AI
-    # Services key they are billed to that resource instead.
-    billing_account: CognitiveServicesAccountKey | DefaultCognitiveServicesAccount
+    # Built-in skills (Layout, Language Detection) are free for only 20 documents per
+    # indexer per day. Beyond that, indexing stops unless a billable Foundry resource is
+    # attached. Choose how: a key, Search's managed identity (no key), or free tier.
+    billing_account: CognitiveServicesAccount
+    if ai_services_key and ai_services_endpoint:
+        raise InputError("Set AZURE_AI_SERVICES_KEY or AZURE_AI_SERVICES_ENDPOINT, not both")
     if ai_services_key:
         billing_account = CognitiveServicesAccountKey(key=ai_services_key)
+    elif ai_services_endpoint:
+        billing_account = AIServicesByIdentity(
+            subdomain_url=check_ai_services_endpoint(ai_services_endpoint)
+        )
     else:
         billing_account = DefaultCognitiveServicesAccount()
 
@@ -638,6 +700,7 @@ def main() -> None:
     openai_endpoint = read_required_setting("AZURE_OPENAI_ENDPOINT")
     embedding_deployment = read_required_setting("AZURE_OPENAI_EMBEDDING_DEPLOYMENT")
     ai_services_key = os.environ.get("AZURE_AI_SERVICES_KEY", "").strip() or None
+    ai_services_endpoint = os.environ.get("AZURE_AI_SERVICES_ENDPOINT", "").strip() or None
 
     # Chunk size in characters, and how many characters neighboring chunks share.
     try:
@@ -656,14 +719,19 @@ def main() -> None:
         raise InputError("Optional embedding dimensions must be an integer") from None
 
     credential = get_credential()
+    # Keyless billing is only understood by newer Search API versions than the SDK's
+    # default, so the indexer client uses a newer one when it is configured.
+    indexer_options = {"api_version": KEYLESS_BILLING_API_VERSION} if ai_services_endpoint else {}
     with (
         credential,
         SearchIndexClient(search_endpoint, credential) as index_client,
         OpenAI(
             base_url=f"{openai_endpoint}/openai/v1/",
-            api_key=get_bearer_token_provider(credential, "https://ai.azure.com/.default"),
+            api_key=get_bearer_token_provider(
+                credential, "https://cognitiveservices.azure.com/.default"
+            ),
         ) as openai_client,
-        SearchIndexerClient(search_endpoint, credential) as indexer_client,
+        SearchIndexerClient(search_endpoint, credential, **indexer_options) as indexer_client,
     ):
         # 2) Read the existing index and test the embedding model before changing anything.
         index = index_client.get_index(index_name)
@@ -691,6 +759,7 @@ def main() -> None:
             chunk_number_skill_endpoint=chunk_number_skill_endpoint,
             chunk_number_skill_key=chunk_number_skill_key,
             ai_services_key=ai_services_key,
+            ai_services_endpoint=ai_services_endpoint,
             split_length=split_length,
             split_overlap=split_overlap,
         )
@@ -707,6 +776,14 @@ def main() -> None:
         indexer_client.create_or_update_skillset(skillset)
         indexer_client.create_or_update_indexer(indexer)
 
+    # Which billing the skillset uses, for the status line printed at the end.
+    if ai_services_key:
+        billing_mode = "configured_key"
+    elif ai_services_endpoint:
+        billing_mode = "managed_identity_foundry_resource"
+    else:
+        billing_mode = "free_allowance_20_documents_per_indexer_per_day"
+
     print(
         json.dumps(
             {
@@ -717,16 +794,8 @@ def main() -> None:
                 "batch_size": 5,
                 "dimensions": index_embedding_size,
                 "model": model_name,
-                "language_detection_billing": (
-                    "configured_key"
-                    if ai_services_key
-                    else "free_allowance_20_documents_per_indexer_per_day"
-                ),
-                "document_layout_billing": (
-                    "configured_key"
-                    if ai_services_key
-                    else "free_allowance_20_documents_per_indexer_per_day"
-                ),
+                "language_detection_billing": billing_mode,
+                "document_layout_billing": billing_mode,
                 "page_numbers": "document_layout_location_metadata",
                 "chunk_numbers": "one_based_within_each_page",
                 "chunk_length_characters": split_length,

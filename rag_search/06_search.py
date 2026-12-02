@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from azure.core.exceptions import AzureError
 from azure.identity import (
+    AzureCliCredential,
     DefaultAzureCredential,
     ManagedIdentityCredential,
     get_bearer_token_provider,
@@ -56,13 +57,15 @@ def read_required_setting(name: str) -> str:
     return value
 
 
-def get_credential() -> DefaultAzureCredential | ManagedIdentityCredential:
+def get_credential() -> AzureCliCredential | DefaultAzureCredential | ManagedIdentityCredential:
     """Select local/default or managed-identity authentication from AZURE_AUTH_MODE."""
     mode = os.environ.get("AZURE_AUTH_MODE", "default")
     if mode == "managed":
         return ManagedIdentityCredential(client_id=os.environ.get("AZURE_CLIENT_ID"))
+    if mode == "cli":
+        return AzureCliCredential(process_timeout=60)  # az can be slow to start
     if mode != "default":
-        raise InputError("AZURE_AUTH_MODE must be 'default' or 'managed'")
+        raise InputError("AZURE_AUTH_MODE must be 'default', 'cli' or 'managed'")
     return DefaultAzureCredential()
 
 
@@ -247,7 +250,9 @@ def main() -> None:
 
             with OpenAI(
                 base_url=f"{openai_endpoint}/openai/v1/",
-                api_key=get_bearer_token_provider(credential, "https://ai.azure.com/.default"),
+                api_key=get_bearer_token_provider(
+                    credential, "https://cognitiveservices.azure.com/.default"
+                ),
             ) as openai_client:
                 query_vector = create_query_embedding(
                     openai_client,
