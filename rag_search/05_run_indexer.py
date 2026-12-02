@@ -16,6 +16,7 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime
 from urllib.parse import urlparse
 
 from azure.core import MatchConditions
@@ -115,38 +116,60 @@ def pause_indexer(
     print(json.dumps({"event": "indexer_paused", "note": "Remains disabled until step 04."}))
 
 
+def is_newer_run(result: IndexerExecutionResult | None, previous_start: datetime | None) -> bool:
+    """True when the latest result belongs to a run that started after our request.
+
+    Search keeps the most recent result even for an old run, so comparing start times
+    is how we avoid mistaking a stale success for the run we just asked for.
+    """
+    if result is None or result.start_time is None:
+        return False
+    return previous_start is None or result.start_time > previous_start
+
+
 def run_and_wait(
     client: SearchIndexerClient, indexer_name: str, deadline: float, poll_seconds: int
 ) -> None:
     """Wait for existing work, request a new run, and reject stale/failed/warning results."""
+    # Step 1: let any run already in progress finish first.
     wait_until_idle(client, indexer_name, deadline, poll_seconds, check_active_run=True)
+
+    # Step 2: remember when the latest run started; our run must start after it.
     before = client.get_indexer_status(indexer_name).last_result
     previous_start = before.start_time if before is not None else None
     if time.monotonic() >= deadline:
         raise InputError("Indexer wait deadline expired before a new run could be requested")
+
+    # Step 3: ask Search to start a run. Acceptance does not mean it has finished.
     client.run_indexer(indexer_name)
     print(json.dumps({"event": "indexer_run_requested", "status": "accepted"}), flush=True)
+
+    # Step 4: poll until a run newer than step 2's appears and finishes.
     while True:
         status = client.get_indexer_status(indexer_name)
         if status.status == "error":
             raise InputError("Indexer is in an error state; inspect execution history in Azure")
         result = status.last_result
-        if (
-            result is not None
-            and result.start_time is not None
-            and (previous_start is None or result.start_time > previous_start)
-        ):
+        if result is not None and is_newer_run(result, previous_start):
             if result.status == "success":
                 check_completed_run(result)
-                print(json.dumps({"event": "indexer_completed", "items_processed": result.item_count}))
+                print(
+                    json.dumps({"event": "indexer_completed", "items_processed": result.item_count})
+                )
                 if result.item_count == 0:
-                    print(json.dumps({
-                        "event": "indexer_no_new_items",
-                        "note": "Change tracking found no new items; verify the intended Blob separately.",
-                    }))
+                    print(
+                        json.dumps(
+                            {
+                                "event": "indexer_no_new_items",
+                                "note": "Change tracking found no new items; verify the intended Blob separately.",
+                            }
+                        )
+                    )
                 return
             if result.status != "inProgress":
-                raise InputError("New indexer run did not succeed; inspect execution history in Azure")
+                raise InputError(
+                    "New indexer run did not succeed; inspect execution history in Azure"
+                )
         print(json.dumps({"event": "indexer_waiting", "phase": "new_run"}), flush=True)
         if time.monotonic() >= deadline:
             raise InputError("Timed out waiting for a newly requested indexer run to complete")
@@ -190,9 +213,13 @@ def main(*, pause: bool = False, wait: bool = False, timeout_seconds: int = 1800
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--pause", action="store_true", help="Disable the indexer and wait until idle.")
+    mode.add_argument(
+        "--pause", action="store_true", help="Disable the indexer and wait until idle."
+    )
     mode.add_argument("--wait", action="store_true", help="Request a new run and wait for success.")
-    parser.add_argument("--timeout-seconds", type=int, default=1800, help="Wait deadline (default: 1800).")
+    parser.add_argument(
+        "--timeout-seconds", type=int, default=1800, help="Wait deadline (default: 1800)."
+    )
     options = parser.parse_args()
     try:
         main(**vars(options))

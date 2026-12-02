@@ -81,25 +81,22 @@ def build_blob_metadata(
     """
     if not blob_name.strip() or any(ord(char) < 32 or ord(char) == 127 for char in blob_name):
         raise InputError("RAG_BLOB_NAME must be nonempty and contain no control characters")
+    # The tenant key becomes /document/<key> in the Search enrichment tree (script 04), so
+    # it must be a plain identifier that cannot collide with a built-in or pipeline path.
+    reserved_names = ("content", "chunks", "pages", "identified_content", "file_data", "file_id")
     if (
         not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tenant_metadata_field)
         or tenant_metadata_field.lower().startswith("metadata_storage_")
-        or tenant_metadata_field.lower()
-        in (
-            "content",
-            "chunks",
-            "pages",
-            "identified_content",
-            "file_data",
-            "file_id",
-        )
+        or tenant_metadata_field.lower() in reserved_names
     ):
         raise InputError("Choose a valid, nonconflicting tenant metadata field name")
 
+    # Three metadata entries are stored on the Blob. Search reads them at indexing time
+    # (tenant_id and file_id are copied onto every chunk), so they must be trustworthy.
     metadata = {
-        "tenant_id": tenant_id,
-        "file_id": make_file_id(blob_name, tenant_id),
-        tenant_metadata_field: tenant_id,
+        "tenant_id": tenant_id,  # for people browsing the Blob
+        "file_id": make_file_id(blob_name, tenant_id),  # stable ID for this file
+        tenant_metadata_field: tenant_id,  # the key script 04 reads the tenant from
     }
     for value in metadata.values():
         if (
@@ -118,6 +115,7 @@ def main() -> None:
     load_dotenv(".env", override=False)
     logging.getLogger("azure").setLevel(logging.CRITICAL)
 
+    # 1) Settings and metadata. Validate everything before touching Azure.
     account_url = read_required_setting("AZURE_STORAGE_ACCOUNT_URL")
     container_name = read_required_setting("AZURE_STORAGE_ACCEPTED_CONTAINER")
     local_file = Path(read_required_setting("RAG_LOCAL_FILE_PATH"))
@@ -134,12 +132,14 @@ def main() -> None:
         raise InputError("RAG_MAX_BLOB_BYTES must be a positive integer")
 
     with local_file.open("rb") as document:
+        # 2) Check the file's size on the open handle, so the file cannot change after the check.
         file_size = os.fstat(document.fileno()).st_size
         if file_size == 0:
             raise InputError("The local document must not be empty")
         if file_size > max_bytes:
             raise InputError("The local document exceeds RAG_MAX_BLOB_BYTES")
 
+        # 3) Upload, replacing any Blob with the same name (content and metadata).
         content_type = mimetypes.guess_type(blob_name)[0] or "application/octet-stream"
         credential = get_credential()
         with (

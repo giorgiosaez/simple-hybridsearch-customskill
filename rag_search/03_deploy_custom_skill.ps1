@@ -96,6 +96,7 @@ function Assert-FunctionHostStorage {
     }
 }
 
+# ---- 1. Build the deployment package locally (no Azure calls) -------------------------
 $work = Join-Path ([IO.Path]::GetTempPath()) ('rag-custom-skill-' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $work 'package'
 $settingsFile = Join-Path $work 'appsettings.json'
@@ -106,6 +107,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $repoRoot "$skillDirectory\$file") -Destination $stage -WhatIf:$false -Confirm:$false
     }
 
+    # ---- 2. Check the package by importing it with Python (still no Azure calls) ------
+    # Confirms both functions register, their bindings match their handlers, and the
+    # model settings exist; also writes the app settings file used in step 8.
     $env:RAG_DEPLOY_ENV_PATH = $envPath
     $env:RAG_DEPLOY_SETTINGS_PATH = $settingsFile
     @'
@@ -148,11 +152,15 @@ Path(os.environ["RAG_DEPLOY_SETTINGS_PATH"]).write_text(json.dumps(settings), en
     if ($LASTEXITCODE -ne 0) { throw 'Local custom-skill configuration validation failed. No Azure resource changes were requested.' }
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -WhatIf:$false -Confirm:$false
 
+    # ---- 3. Ask for confirmation; -WhatIf stops here ----------------------------------
     if ((-not $PreflightOnly -or $WhatIfPreference) -and -not $PSCmdlet.ShouldProcess(
         "$ResourceGroup / $FunctionAppName in $Location",
         "Create billable Linux Python 3.12 Consumption hosting and deploy the summary and numbering functions"
     )) { return }
 
+    # ---- 4. Read-only checks of the Azure resources this script may reuse --------------
+    # Refuses to touch any storage account, app or plan this script did not create
+    # (they carry a ragCustomSkill tag) and stops if host storage blocks public access.
     $account = Invoke-AzureJson @('account', 'show')
     $modelResource = Invoke-AzureJson @('resource', 'show', '--ids', $OpenAIResourceId)
     if ($modelResource.properties.publicNetworkAccess -eq 'Disabled') {
@@ -195,11 +203,13 @@ Path(os.environ["RAG_DEPLOY_SETTINGS_PATH"]).write_text(json.dumps(settings), en
             throw 'The existing Function is attached to a different plan; refusing an automatic plan move.'
         }
     }
+    # ---- 5. -PreflightOnly stops here, before anything is created ----------------------
     if ($PreflightOnly) {
         Write-Host 'Preflight passed: local package and existing Azure prerequisites checked; no Azure resources changed.'
         Write-Host 'This does not prove runtime reachability, policy approval for new resources, quota availability, or RBAC propagation.'
         return
     }
+    # ---- 6. Create the hosting: resource group, host storage and Function App ---------
     $null = Invoke-AzureJson @('group', 'create', '--name', $ResourceGroup, '--location', $Location)
     if (-not $storage) {
         $storage = Invoke-AzureJson @(
@@ -260,6 +270,8 @@ Path(os.environ["RAG_DEPLOY_SETTINGS_PATH"]).write_text(json.dumps(settings), en
     }
     $appInfo = Invoke-AzureJson @('functionapp', 'show', '--resource-group', $ResourceGroup, '--name', $FunctionAppName)
     if (-not $appInfo.id) { throw 'Function App resource ID was not returned; deployment stopped before configuration.' }
+    # ---- 7. Give the app an identity and let it call the summary model -----------------
+    # Both functions run under this identity; only the summary function uses the model.
     $identity = $appInfo.identity
     if (-not $identity.principalId) {
         # A targeted PATCH preserves Linux hosting instead of updating the whole site.
@@ -286,11 +298,15 @@ Path(os.environ["RAG_DEPLOY_SETTINGS_PATH"]).write_text(json.dumps(settings), en
         'role', 'assignment', 'create', '--assignee-object-id', $identity.principalId,
         '--assignee-principal-type', 'ServicePrincipal', '--role', 'Cognitive Services OpenAI User', '--scope', $OpenAIResourceId
     )
+    # ---- 8. Apply app settings and deploy the package (remote build) -------------------
     $null = Invoke-AzureJson @('functionapp', 'config', 'appsettings', 'set', '--resource-group', $ResourceGroup, '--name', $FunctionAppName, '--settings', "@$settingsFile")
     $null = Invoke-AzureJson @('functionapp', 'deployment', 'source', 'config-zip', '--resource-group', $ResourceGroup, '--name', $FunctionAppName, '--src', $zip, '--build-remote', 'true')
 
     $appInfo = Invoke-AzureJson @('functionapp', 'show', '--resource-group', $ResourceGroup, '--name', $FunctionAppName)
     if (-not $appInfo.id) { throw 'Function App resource ID was not returned; cannot synchronize triggers.' }
+    # ---- 9. Prove both authenticated routes answer ---------------------------------------
+    # An empty batch must be rejected with 400, which shows the host key works and the
+    # function code is running without sending any document text.
     $keys = Invoke-AzureJson @('functionapp', 'keys', 'list', '--resource-group', $ResourceGroup, '--name', $FunctionAppName)
     if (-not $keys.functionKeys.default) { throw 'No Function host key was returned; .env was not updated.' }
     $env:RAG_DEPLOY_SKILL_ENDPOINT = "https://$($appInfo.defaultHostName)/api/enrich"
@@ -325,6 +341,7 @@ Path(os.environ["RAG_DEPLOY_SETTINGS_PATH"]).write_text(json.dumps(settings), en
     }
     if (-not $responsive) { throw 'Function readiness could not be verified.' }
     }
+    # ---- 10. Make Azure list both functions, then wait until they are registered -------
     $null = Invoke-AzureJson @('rest', '--method', 'post', '--url', "https://management.azure.com$($appInfo.id)/syncfunctiontriggers?api-version=2024-04-01")
     $registered = $false
     for ($attempt = 0; $attempt -lt 12; $attempt++) {
@@ -340,6 +357,8 @@ Path(os.environ["RAG_DEPLOY_SETTINGS_PATH"]).write_text(json.dumps(settings), en
     if (-not $registered) {
         throw 'The routes respond, but required functions are not registered after trigger synchronization. Check host logs or Application Insights. Local .env was not updated.'
     }
+    # ---- 11. Save both endpoints and the shared key (never printed) --------------------
+    # Only now, after every check passed, so a failed deployment leaves .env unchanged.
     @'
 import os
 from dotenv import set_key

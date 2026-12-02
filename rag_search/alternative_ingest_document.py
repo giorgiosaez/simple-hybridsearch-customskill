@@ -1,9 +1,19 @@
-"""Alternative ingestion: populate the same eleven-field contract directly from Python.
+"""Alternative ingestion: do in Python what the Search indexer normally does natively.
 
-Extract physical pages, split them into overlapping character-based chunks, generate page summaries and
-page/chunk embeddings, detect languages, and upload complete Search records.
-For the same tenant/file, upload the new generation before removing stale chunks.
-The summary-only Function does not import or package this module.
+The recommended route (scripts 01-06) lets Azure AI Search crack, split, embed and
+enrich each document. This optional script produces the same eleven-field records
+itself and uploads them straight into the index.
+
+For one Blob it runs these steps (see ingest_document):
+  1. Read the trusted tenant and file IDs from the Blob's metadata.
+  2. Download the Blob and extract its pages.
+  3. Split each page into overlapping chunks.
+  4. Embed every chunk; summarize and embed every whole page.
+  5. Detect each chunk's language.
+  6. Upload the new records, then delete that file's stale records.
+
+The summary-only Function does not import or package this module. Do not use it
+and managed indexing on the same corpus: they create different chunk keys.
 """
 
 import hashlib
@@ -46,6 +56,14 @@ class InputError(ValueError):
 
 class IndexingError(RuntimeError):
     """An incomplete Search upload or deletion that requires an explicit retry."""
+
+
+# Search accepts at most 1000 documents per request; stay well below that.
+MAX_BATCH_DOCUMENTS = 100
+MAX_BATCH_BYTES = 8 * 1024 * 1024
+
+
+# --- Data passed between the steps ---------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -137,6 +155,11 @@ def get_credential() -> DefaultAzureCredential | ManagedIdentityCredential:
     if mode != "default":
         raise InputError("AZURE_AUTH_MODE must be 'default' or 'managed'")
     return DefaultAzureCredential()
+
+
+def is_valid_vector(vector: list[float], dimensions: int) -> bool:
+    """Accept a vector only if it has the index's size, finite values, and is not all zeros."""
+    return len(vector) == dimensions and all(math.isfinite(v) for v in vector) and any(vector)
 
 
 def file_filter(tenant_id: str, file_id: str) -> str:
@@ -255,11 +278,7 @@ def embed_texts(
         if len(response.data) != 1 or response.data[0].index != 0:
             raise InputError("Embedding response shape is invalid")
         vector = response.data[0].embedding
-        if (
-            len(vector) != dimensions
-            or not all(math.isfinite(v) for v in vector)
-            or not any(vector)
-        ):
+        if not is_valid_vector(vector, dimensions):
             raise InputError("Embedding is invalid or has a dimension mismatch")
         vectors.append(vector)
     return vectors
@@ -353,11 +372,11 @@ def map_documents(
         if (
             enrichment is None
             or not enrichment.summary.strip()
-            or len(enrichment.embedding) != dimensions
-            or not all(math.isfinite(value) for value in enrichment.embedding)
-            or not any(enrichment.embedding)
+            or not is_valid_vector(enrichment.embedding, dimensions)
         ):
             raise InputError("Every physical page requires a valid summary and embedding")
+    # The key depends on the whole generation, so a re-ingested file gets new keys and
+    # its old records can be told apart (and deleted) after the new ones are uploaded.
     generation = hashlib.sha256(
         json.dumps(
             [
@@ -368,46 +387,49 @@ def map_documents(
     ).hexdigest()
     documents: list[dict[str, object]] = []
     for position, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
-        if (
-            len(vector) != dimensions
-            or not all(math.isfinite(v) for v in vector)
-            or not any(vector)
-        ):
+        if not is_valid_vector(vector, dimensions):
             raise InputError("Chunk embedding is invalid or has a dimension mismatch")
         key = hashlib.sha256(
             json.dumps([tenant_id, file_id, generation, chunk.page_number, chunk.number]).encode(
                 "utf-8"
             )
         ).hexdigest()
+        page = page_enrichments[chunk.page_number]
+        # fmt: off
         documents.append(
             {
-                "chunk_id": key,
-                "tenant_id": tenant_id,
-                "file_id": file_id,
-                "page_number": chunk.page_number,
-                "chunk_number": chunk.number,
-                "chunk_content": chunk.content,
-                "embeddings": vector,
-                "page_content": chunk.page_content,
-                "page_summary": page_enrichments[chunk.page_number].summary,
-                "page_embeddings": page_enrichments[chunk.page_number].embedding,
-                "languages": languages[position],
+                # Keys and Blob identity
+                "chunk_id":        key,
+                "tenant_id":       tenant_id,
+                "file_id":         file_id,
+                # Position of the chunk
+                "page_number":     chunk.page_number,
+                "chunk_number":    chunk.number,
+                # The chunk itself
+                "chunk_content":   chunk.content,
+                "embeddings":      vector,
+                "languages":       languages[position],
+                # Its whole source page, repeated on every chunk of that page
+                "page_content":    chunk.page_content,
+                "page_summary":    page.summary,
+                "page_embeddings": page.embedding,
             }
         )
+        # fmt: on
     if len({document["chunk_id"] for document in documents}) != len(documents):
         raise InputError("Chunker returned duplicate page/chunk identifiers")
     return documents
 
 
 def batches(documents: list[dict[str, object]]) -> Iterator[list[dict[str, object]]]:
-    """Yield upload/delete batches of at most 100 records and 8 MiB of record JSON."""
+    """Yield upload/delete batches within MAX_BATCH_DOCUMENTS and MAX_BATCH_BYTES."""
     batch: list[dict[str, object]] = []
     size = 0
     for document in documents:
         length = len(json.dumps(document, allow_nan=False).encode("utf-8"))
-        if length > 8 * 1024 * 1024:
+        if length > MAX_BATCH_BYTES:
             raise InputError("An index document exceeds the baseline request size limit")
-        if batch and (len(batch) == 100 or size + length > 8 * 1024 * 1024):
+        if batch and (len(batch) == MAX_BATCH_DOCUMENTS or size + length > MAX_BATCH_BYTES):
             yield batch
             batch, size = [], 0
         batch.append(document)
@@ -478,26 +500,38 @@ def ingest_document(
     Read both IDs from metadata and bind the download to that Blob version.
     """
     started = time.monotonic()
+
+    def log(event: str, **fields: object) -> None:
+        """Print one JSON progress line. Never include document text or raw IDs."""
+        elapsed = {"elapsed_seconds": round(time.monotonic() - started, 3)}
+        print(json.dumps({"event": event, **fields, **elapsed}), file=sys.stderr)
+
     context: dict[str, object] = {
         "document": hashlib.sha256(blob_name.encode("utf-8")).hexdigest(),
     }
-    phase = "metadata"
+    phase = "metadata"  # updated before each step so a failure reports where it stopped
     print(json.dumps({"event": "ingestion_started", **context}), file=sys.stderr)
     try:
+        # Step 1: identity. Both IDs come from the Blob's metadata, never from defaults.
         properties = blob.get_blob_properties()
         tenant_id, file_id = read_blob_identity(properties.metadata, tenant_metadata_field)
         context["tenant_id"] = tenant_id
         context["file_id_hash"] = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
 
+        # Step 2: download (pinned to the ETag checked above) and extract pages.
         phase = "download"
         data = read_blob(blob, max_bytes, expected_etag=properties.etag)
         phase = "extraction"
         pages = extract_pages(blob_name, data)
         if not 0 < len(pages) <= max_pages:
             raise InputError("Document exceeds the configured page limit")
+
+        # Step 3: split each page into overlapping chunks.
         phase = "chunking"
         chunks = chunker(pages)
         context["chunks_produced"] = len(chunks)
+
+        # Step 4: embed every chunk, then summarize and embed every whole page.
         phase = "embedding"
         vectors = embed_texts(
             openai, deployment, [c.content for c in chunks], dimensions, requested_dimensions
@@ -506,6 +540,8 @@ def ingest_document(
         page_enrichments = enrich_pages(
             openai, pages, deployment, summary_deployment, dimensions, requested_dimensions
         )
+
+        # Step 5: detect each chunk's language, then assemble the complete records.
         phase = "language_detection"
         languages = detect_chunk_languages(language_client, chunks)
         documents = map_documents(
@@ -517,6 +553,9 @@ def ingest_document(
             page_enrichments=page_enrichments,
             languages=languages,
         )
+
+        # Step 6: replace. Remember the file's current records, upload the new ones,
+        # and only then delete the old ones, so a failed upload never leaves a gap.
         phase = "snapshot"
         old_keys = find_keys(search, tenant_id, file_id)
         phase = "upload"
@@ -525,32 +564,12 @@ def ingest_document(
         phase = "cleanup"
         stale = old_keys - {str(document["chunk_id"]) for document in documents}
         delete_keys(search, stale)
+
         result = {"chunks_indexed": len(documents), "stale_chunks_deleted": len(stale)}
-        print(
-            json.dumps(
-                {
-                    "event": "ingestion_completed",
-                    **context,
-                    **result,
-                    "elapsed_seconds": round(time.monotonic() - started, 3),
-                }
-            ),
-            file=sys.stderr,
-        )
+        log("ingestion_completed", **{**context, **result})
         return result
     except Exception as exc:
-        print(
-            json.dumps(
-                {
-                    "event": "ingestion_failed",
-                    **context,
-                    "phase": phase,
-                    "error_type": type(exc).__name__,
-                    "elapsed_seconds": round(time.monotonic() - started, 3),
-                }
-            ),
-            file=sys.stderr,
-        )
+        log("ingestion_failed", **context, phase=phase, error_type=type(exc).__name__)
         raise
 
 
@@ -559,14 +578,19 @@ def main() -> None:
     load_dotenv(".env", override=False)
     for name in ("azure", "openai", "httpx", "httpcore", "pypdf"):
         logging.getLogger(name).setLevel(logging.CRITICAL)
-    search_endpoint, index_name = required("AZURE_SEARCH_ENDPOINT"), required("AZURE_SEARCH_INDEX")
+    # 1) Settings: the Search index, the Blob to ingest, and the models/services to call.
+    search_endpoint = required("AZURE_SEARCH_ENDPOINT")
+    index_name = required("AZURE_SEARCH_INDEX")
     account_url = required("AZURE_STORAGE_ACCOUNT_URL")
-    container, blob_name = required("AZURE_STORAGE_ACCEPTED_CONTAINER"), required("RAG_BLOB_NAME")
+    container = required("AZURE_STORAGE_ACCEPTED_CONTAINER")
+    blob_name = required("RAG_BLOB_NAME")
     tenant_metadata_field = required("AZURE_SEARCH_TENANT_METADATA_FIELD")
     openai_endpoint = required("AZURE_OPENAI_ENDPOINT")
     deployment = required("AZURE_OPENAI_EMBEDDING_DEPLOYMENT")
     summary_deployment = required("AZURE_OPENAI_SUMMARY_DEPLOYMENT")
     language_endpoint = required("AZURE_LANGUAGE_ENDPOINT")
+
+    # None lets the model choose its default vector size; it must match the index either way.
     requested = (
         positive_int("AZURE_OPENAI_EMBEDDING_DIMENSIONS", 1)
         if "AZURE_OPENAI_EMBEDDING_DIMENSIONS" in os.environ
@@ -578,8 +602,10 @@ def main() -> None:
         chunk_size=positive_int("AZURE_SEARCH_SPLIT_LENGTH", 5000),
         overlap=int(os.environ.get("AZURE_SEARCH_SPLIT_OVERLAP", "750")),
     )
+
     credential = get_credential()
     with credential, SearchIndexClient(search_endpoint, credential) as indexes:
+        # 2) The existing index decides the vector size, and it must support tenant filters.
         index = indexes.get_index(index_name)
         fields = {field.name: field for field in index.fields}
         vector_field = fields.get("embeddings")
@@ -591,6 +617,7 @@ def main() -> None:
         page_vector = fields.get("page_embeddings")
         if page_vector is None or page_vector.vector_search_dimensions != dimensions:
             raise InputError("Page/chunk vectors must have matching dimensions; run script 02")
+        # 3) Open every client, then ingest the one configured Blob.
         with (
             OpenAI(
                 base_url=f"{openai_endpoint}/openai/v1/",
