@@ -20,6 +20,7 @@
 !/rag_search/05_run_indexer.py
 !/rag_search/06_search.py
 !/rag_search/alternative_ingest_document.py
+!/rag_search/check_model_access.py
 
 !/custom_skill/
 /custom_skill/*
